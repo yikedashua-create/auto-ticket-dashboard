@@ -510,6 +510,8 @@ def main():
     p_fetch.add_argument("--force", action="store_true", help="覆盖已存在的 xlsx")
     p_fetch.add_argument("--trigger", action="store_true", help="拉完自动触发 gen+git+push")
     p_fetch.add_argument("--today", action="store_true", help="包含今天（默认只拉昨天及更早，见 fetch_recent v2.3）")
+    p_fetch.add_argument("--source", choices=["xlsx", "api"], default="xlsx",
+                         help="数据源: xlsx=elephant 导出(默认/原路径) / api=order-list 接口适配层直落 raw parquet")
     p_fetch.set_defaults(func=cmd_fetch)
 
     # token-check（2026-09-11 新增：探活 + 自动恢复 + 提前告警）
@@ -754,8 +756,61 @@ def cmd_watchdog(args):
     return run_watchdog()
 
 
+def _cmd_fetch_api(args):
+    """--source api：走 order-list 接口适配层，直落 raw/YYYY-MM-DD.parquet。
+
+    与原 xlsx 路径完全隔离：默认 --source xlsx，任何计划任务/watchdog 不传该参数
+    时行为一字不变。产出 parquet 与原 xlsx 66 列同构，gen 无需改动。
+    """
+    from .order_list_adapter import write_day_parquet, fetch_days
+
+    if args.date:
+        days = [args.date]
+        results = [write_day_parquet(d, force=args.force) for d in days]
+        results = [(d, st, n, p) for d, (st, n, p) in zip(days, results)]
+    else:
+        n_days = 1 if args.yesterday else args.days
+        results = fetch_days(n_days, include_today=args.today, force=args.force)
+
+    ok = sum(1 for _, st, _, _ in results if st == "ok")
+    skipped = sum(1 for _, st, _, _ in results if st == "skip")
+    failed = sum(1 for _, st, _, _ in results if st in ("empty", "error"))
+    new_rows = sum(n for _, st, n, _ in results if st == "ok")
+    print(f"\n=== order-list 接口拉取汇总 ===")
+    print(f"  新增落地: {ok} 天 / {new_rows} 单")
+    print(f"  已存在跳过: {skipped}")
+    print(f"  无数据/失败: {failed}")
+    for d, st, n, p in results:
+        print(f"  [{st.upper():5s}] {d} {'%d 单' % n if n else ''} {p if st == 'ok' else ''}")
+
+    if args.trigger and ok > 0:
+        print(f"\n>>> 触发 gen + git + push ...")
+        from .trigger import execute_trigger
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        gen_script = os.path.join(repo_dir, "gen_dashboard_data.py")
+        latest = max((d for d, st, _, _ in results if st == "ok"), default=None)
+        result = execute_trigger(
+            file_path=os.path.join(repo_dir, "raw", "%s.parquet" % latest) if latest else "(no new file)",
+            file_size=new_rows,
+            script_dir=repo_dir,
+            gen_script=gen_script,
+            git_remote="origin",
+            git_branch="main",
+            commit_message="data: order-list 接口补数 %d 天/%d 单" % (ok, new_rows),
+            push_enabled=True,
+        )
+        if result.success:
+            print(f"[OK] 触发成功 ({result.duration:.1f}s)")
+        else:
+            print(f"[X] 触发失败: {result.error}")
+            return 1
+    return 0 if failed == 0 else 1
+
+
 def cmd_fetch(args):
     """调 API 拉 xlsx 到 DATA_DIR（v1，2026-08-27）"""
+    if getattr(args, "source", "xlsx") == "api":
+        return _cmd_fetch_api(args)
     from .elephant_api import fetch_day, fetch_recent
 
     # 1. 拉数据
