@@ -2813,7 +2813,7 @@ function renderOverview() {
         <div class="kpi ${kpiCls(s.total_orders, cs && cs.total_orders, 'good')}">
           <div class="kpi-label">📦 订单总数</div>
           <div class="kpi-value" data-count="${s.total_orders}">${fmt.num(s.total_orders)}</div>
-          <div class="kpi-sub">${s.total_days} 天 · 原单口径</div>
+          <div class="kpi-sub">${s.total_days} 天主单 · 排除拆分子单</div>
           <div class="kpi-sub-row">${cs ? cmpBadge(s.total_orders, cs.total_orders, "rate", false) : ""}</div>
         </div>
         <div class="kpi ${kpiCls(tTot, cs && cs.ticket_total, 'good')}">
@@ -2837,7 +2837,7 @@ function renderOverview() {
         <div class="kpi ${kpiCls(s.total_segments, cs && cs.total_segments, 'good')}">
           <div class="kpi-label">✈️ 航段总数</div>
           <div class="kpi-value" data-count="${s.total_segments}">${fmt.num(s.total_segments)}</div>
-          <div class="kpi-sub">一票 = 1 段 · 往返 = 2 段</div>
+          <div class="kpi-sub">1 人 1 航程 = 1 航段</div>
           <div class="kpi-sub-row">${cs ? cmpBadge(s.total_segments, cs.total_segments, "rate", false) : ""}</div>
         </div>
       </div>
