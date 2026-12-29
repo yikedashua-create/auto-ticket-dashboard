@@ -94,8 +94,47 @@ def _read_creds():
     return key, sec
 
 
+def _parse_http_date(s):
+    """把响应头 Date（IMF-fixdate）解析成 epoch 秒；失败返回 None"""
+    try:
+        from email.utils import parsedate_to_datetime
+        return parsedate_to_datetime(s).timestamp()
+    except Exception:
+        return None
+
+
+_CLOCK_OFFSET = None  # 服务器时间 - 本机时间（秒），懒加载
+
+
+def _measure_clock_offset():
+    """用网关响应头 Date 估算本机时钟偏差。
+
+    背景（2026-12-29 实测）：本机时钟比服务器快约 36 秒，签名时间戳窗口约 ±30 秒，
+    `X-App-Timestamp` 用本机时间会被判 401「应用请求签名无效」，看起来像密钥失效。
+    这里量一次偏移，签名时用 `time.time() + offset`，避免受本机时钟漂移影响。
+    """
+    global _CLOCK_OFFSET
+    t0 = time.time()
+    try:
+        conn = http.client.HTTPSConnection(HOST, timeout=15)
+        try:
+            conn.request("GET", PATH + "?limit=1")
+            r = conn.getresponse()
+            r.read()
+            server_ts = _parse_http_date(r.getheader("Date"))
+        finally:
+            conn.close()
+    except Exception:
+        return 0.0
+    if server_ts is None:
+        return 0.0
+    _CLOCK_OFFSET = server_ts - (t0 + time.time()) / 2.0
+    return _CLOCK_OFFSET
+
+
 def _sign(app_key, secret, method, host, path_query, body=b""):
-    ts = str(int(time.time()))
+    offset = _CLOCK_OFFSET if _CLOCK_OFFSET is not None else 0.0
+    ts = str(int(time.time() + offset))
     nonce = secrets.token_urlsafe(24)
     body_hash = hashlib.sha256(body).hexdigest()
     canonical = chr(10).join(("app-auth-v1", app_key, method.upper(), host.lower(),
@@ -107,13 +146,22 @@ def _sign(app_key, secret, method, host, path_query, body=b""):
 
 def request(path_query, timeout=60):
     key, sec = _read_creds()
-    conn = http.client.HTTPSConnection(HOST, timeout=timeout)
-    try:
-        conn.request("GET", path_query, body=b"", headers=_sign(key, sec, "GET", HOST, path_query))
-        r = conn.getresponse()
-        return r.status, r.read().decode("utf-8", "replace")
-    finally:
-        conn.close()
+    if _CLOCK_OFFSET is None:
+        _measure_clock_offset()
+    for attempt in (1, 2):
+        conn = http.client.HTTPSConnection(HOST, timeout=timeout)
+        try:
+            conn.request("GET", path_query, body=b"", headers=_sign(key, sec, "GET", HOST, path_query))
+            r = conn.getresponse()
+            body = r.read().decode("utf-8", "replace")
+        finally:
+            conn.close()
+        # 401 可能是时钟偏移漂移：重测偏差后再试一次
+        if r.status == 401 and attempt == 1:
+            _measure_clock_offset()
+            continue
+        return r.status, body
+    return r.status, body
 
 
 # ---------------------------------------------------------------- 按日拉取
