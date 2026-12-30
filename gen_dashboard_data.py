@@ -1103,6 +1103,14 @@ def sync_raw(force=False):
     - force=True：忽略 mtime 检查，强制全转（xlsx 重新上传但 mtime 顺序倒挂时用）
     """
     os.makedirs(RAW_DIR, exist_ok=True)
+    # 2026-12-30：elephant xlsx 通道关闭开关（与 auto_sync/config.py 同一开关文件）
+    # 关闭后不再把 DATA_DIR 的 xlsx 转成 parquet，raw 只由接口适配层生成。
+    _xlsx_flag = os.path.join(OUT_DIR, "auto_sync", "data", "xlsx_channel.disabled")
+    if os.path.exists(_xlsx_flag) or os.environ.get("AUTO_SYNC_XLSX_CHANNEL", "").strip().lower() in (
+            "off", "0", "false", "no", "disabled"):
+        print("[sync] xlsx 通道已关闭，跳过 xlsx → parquet 转换（raw 仅来自接口）")
+        return sorted([f.replace(".parquet", "") for f in os.listdir(RAW_DIR)
+                       if re.match(r"\d{4}-\d{2}-\d{2}\.parquet", f)])
     xlsx_files = sorted([f for f in os.listdir(DATA_DIR)
                         if re.match(r"\d{4}-\d{2}-\d{2}\.xlsx", f) and not f.startswith("~$")])
     converted = 0

@@ -811,6 +811,12 @@ def cmd_fetch(args):
     """调 API 拉 xlsx 到 DATA_DIR（v1，2026-08-27）"""
     if getattr(args, "source", "xlsx") == "api":
         return _cmd_fetch_api(args)
+    # 2026-12-30：xlsx 通道总开关关闭时直接跳过（不请求、不告警、不触发 gen）
+    from .config import xlsx_channel_enabled, XLSX_CHANNEL_DISABLED_FLAG
+    if not xlsx_channel_enabled():
+        print("[xlsx 通道已关闭] 跳过 elephant xlsx 拉取；恢复请删除开关文件: "
+              + XLSX_CHANNEL_DISABLED_FLAG)
+        return 0
     from .elephant_api import fetch_day, fetch_recent
 
     # 1. 拉数据

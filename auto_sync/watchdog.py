@@ -186,6 +186,11 @@ def check_freshness(actions):
     now = _now_bj()
     if now.hour < 9 or (now.hour == 9 and now.minute < 30):
         return  # 08:35 正常流程可能还在跑，别抢
+    # 2026-12-30：xlsx 通道已关闭 → 不再自动补拉（补拉走的也是 xlsx 通道，必失败）
+    from .config import xlsx_channel_enabled
+    if not xlsx_channel_enabled():
+        print("[watchdog] xlsx 通道已关闭，跳过数据新鲜度自愈")
+        return
     today = now.strftime("%Y-%m-%d")
     yest = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     required = today if (now.hour > 17 or (now.hour == 17 and now.minute >= 40)) else yest

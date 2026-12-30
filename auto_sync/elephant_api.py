@@ -253,6 +253,11 @@ def fetch_day(date_str: str, *, force: bool = False, timeout: int = 90) -> Fetch
     Returns:
         FetchResult
     """
+    # 2026-12-30：xlsx 通道关闭时兜底跳过（防其他脚本直接调 fetch_day）
+    from .config import xlsx_channel_enabled
+    if not xlsx_channel_enabled():
+        return FetchResult(date=date_str, success=True, skipped=True,
+                           error="xlsx 通道已关闭")
     t0 = time.time()
     target = Path(DATA_DIR) / f'{date_str}.xlsx'
 

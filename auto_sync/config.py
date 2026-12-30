@@ -80,6 +80,26 @@ class AutoSyncConfig:
 DEFAULT_CONFIG = AutoSyncConfig()
 
 
+# ===== elephant xlsx 通道总开关（2026-12-30 新增）=====
+# 背景：elephant 导出自 12-18 起持续 503，流水线已改走 order-list 接口（--source api）。
+# 把 xlsx 通道统一关掉：拉数(fetch 默认 xlsx)、watcher 监控、watchdog 自动补拉、
+# gen 的 sync_raw(xlsx->parquet) 全部跳过；接口通道（--source api）不受影响。
+#
+# 关闭方式（任一即可）：
+#   1) 存在开关文件 auto_sync/data/xlsx_channel.disabled（推荐，删除文件即恢复）
+#   2) 环境变量 AUTO_SYNC_XLSX_CHANNEL=off / 0 / false / disabled
+XLSX_CHANNEL_DISABLED_FLAG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "xlsx_channel.disabled")
+
+
+def xlsx_channel_enabled() -> bool:
+    """elephant xlsx 通道是否启用；False 表示已关闭"""
+    env = os.environ.get("AUTO_SYNC_XLSX_CHANNEL", "").strip().lower()
+    if env in ("off", "0", "false", "no", "disabled"):
+        return False
+    return not os.path.exists(XLSX_CHANNEL_DISABLED_FLAG)
+
+
 def resolve_paths(config: AutoSyncConfig, script_dir: str) -> AutoSyncConfig:
     """把相对路径转绝对路径（基于 script_dir）
 

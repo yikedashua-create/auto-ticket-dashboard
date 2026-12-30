@@ -177,6 +177,11 @@ class WatcherWorker:
           3. 从未触发过
         """
         try:
+            # 2026-12-30：xlsx 通道已关闭 → 启动扫描也不处理
+            from .config import xlsx_channel_enabled
+            if not xlsx_channel_enabled():
+                log.info("启动扫描跳过：xlsx 通道已关闭")
+                return
             # 找最新的 .xlsx
             candidates = []
             for fn in os.listdir(self.config.watch_dir):
@@ -238,6 +243,10 @@ class WatcherWorker:
 
     def on_file_event(self, file_path: str, event_type: str):
         """watchdog 事件回调（同步触发，不做耗时操作）"""
+        # 2026-12-30：xlsx 通道已关闭 → 不再响应源目录的 xlsx 文件事件
+        from .config import xlsx_channel_enabled
+        if not xlsx_channel_enabled():
+            return
         # 过滤：只处理 xlsx 且不在 ignore 列表
         if not _matches_any(os.path.basename(file_path), self.config.file_patterns):
             return
