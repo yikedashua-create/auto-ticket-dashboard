@@ -157,6 +157,10 @@
   .kpi-row.cols-5 { grid-template-columns: repeat(5, 1fr); }
   .kpi-row.cols-6 { grid-template-columns: repeat(6, 1fr); }
   .kpi-row.cols-7 { grid-template-columns: repeat(7, 1fr); }
+  .kpi-row.cols-9 { grid-template-columns: repeat(9, 1fr); }
+  .kpi-row.cols-9 .kpi { padding: 12px 10px; }
+  .kpi-row.cols-9 .kpi-label { font-size: 11px; letter-spacing: 0; }
+  .kpi-row.cols-9 .kpi-value { font-size: 22px; }
   .kpi {
     background: #131c30;
     border: 1px solid #1e3a5f;
@@ -1971,6 +1975,48 @@ function _mergeWeekFailures(days, prevDays) {
   return out;
 }
 
+/* ===== 2026-12-31：双口径汇总辅助（订单总量 / 出票总量） =====
+   日行（daily / daily_detail.summary 等）汇总出票总量口径字段；
+   旧数据缺新字段时回退为订单口径，保证历史 litesum 不炸。 */
+function _aggDailySums(rows) {
+  const g = (k) => (rows || []).reduce((s, r) => s + (Number(r && r[k]) || 0), 0);
+  const x = {
+    total: g("total"), order_total: g("order_total"), invalid_total: g("invalid_total"),
+    actual_total: g("actual_total"), rule_fail_total: g("rule_fail_total"),
+    A: g("A"), B: g("B"), C: g("C"), D: g("D"),
+    order_A: g("order_A"), order_B: g("order_B"),
+    total_segments: g("total_segments"),
+    profit_sum: g("profit_sum"), profit_pos: g("profit_pos"),
+  };
+  if (!x.order_total) x.order_total = x.total;
+  if (!x.order_A && !x.order_B) { x.order_A = x.A; x.order_B = x.B; }
+  if (!x.actual_total) x.actual_total = Math.max(0, x.total - x.C);
+  return x;
+}
+function _deriveSummary(x) {
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const t = x.ticket_total != null ? x.ticket_total : (x.total || 0);
+  const ord = x.order_total != null ? x.order_total : (x.total_orders || 0);
+  const actual = x.actual_total != null ? x.actual_total : Math.max(0, t - (x.C || 0));
+  const oa = x.order_A != null ? x.order_A : (x.A || 0);
+  const ob = x.order_B != null ? x.order_B : (x.B || 0);
+  return {
+    ticket_total: t, order_total: ord, actual_total: actual,
+    invalid_total: x.invalid_total || 0, rule_fail_total: x.rule_fail_total || 0,
+    A_ratio: t ? r2((x.A || 0) / t * 100) : 0,
+    B_ratio: t ? r2((x.B || 0) / t * 100) : 0,
+    C_ratio: t ? r2((x.C || 0) / t * 100) : 0,
+    D_ratio: t ? r2((x.D || 0) / t * 100) : 0,
+    auto_coverage_rate: ord ? r2((oa + ob) / ord * 100) : 0,
+    auto_succ_rate: t ? r2((x.A || 0) / t * 100) : 0,
+    auto_succ_rate_2: actual ? r2((x.A || 0) / actual * 100) : 0,
+    auto_fail_rate: t ? r2((x.B || 0) / t * 100) : 0,
+    auto_fail_rate_2: actual ? r2((x.B || 0) / actual * 100) : 0,
+    c_rate: t ? r2((x.C || 0) / t * 100) : 0,
+    full_rule_coverage_rate: actual ? r2((x.rule_fail_total || 0) / actual * 100) : 0,
+  };
+}
+
 /* 计算某月某周的数据（按日聚合 + 合并 daily_detail）
    weekKey 格式: "2026-07|W1" */
 function getWeekData(weekKey) {
@@ -1983,19 +2029,17 @@ function getWeekData(weekKey) {
   const dailyRows = (m.daily || []).filter(d => days.includes(d.date));
   if (dailyRows.length === 0) return null;
 
-  // 聚合 summary
-  const total = dailyRows.reduce((s, r) => s + r.total, 0);
-  const A = dailyRows.reduce((s, r) => s + r.A, 0);
-  const B = dailyRows.reduce((s, r) => s + r.B, 0);
-  const C = dailyRows.reduce((s, r) => s + r.C, 0);
-  const D = dailyRows.reduce((s, r) => s + r.D, 0);
-  const profit_sum = dailyRows.reduce((s, r) => s + r.profit_sum, 0);
-  const profit_pos = dailyRows.reduce((s, r) => s + r.profit_pos, 0);
+  // 聚合 summary（2026-12-31：出票总量为主口径，订单总量/航段/覆盖率走订单口径）
+  const sums = _aggDailySums(dailyRows);
+  const total = sums.total;
+  const A = sums.A, B = sums.B, C = sums.C, D = sums.D;
+  const profit_sum = sums.profit_sum;
+  const profit_pos = sums.profit_pos;
   // v11.9.13（2026-10-21）：周级 summary 补 total_segments。
   // 此前缺失导致 renderOverview 渲染「航段总数」时 fmt.num(undefined) 抛
   // TypeError（异步 switchPeriod 内静默失败）→ 点 W1/W2/W3 页面毫无反应。
-  const seg = dailyRows.reduce((s, r) => s + (r.total_segments || 0), 0);
-  const auto = A + B;
+  const seg = sums.total_segments;
+  const dsum = _deriveSummary({ ...sums, ticket_total: total });
 
   // 合并 daily_detail（用于下钻）
   const daily_detail = {};
@@ -2033,16 +2077,11 @@ function getWeekData(weekKey) {
     summary: {
       month: `${mKey} ${wKey}`,
       total_days: days.length,
-      total_orders: total,
+      total_orders: sums.order_total,
       total_segments: seg,
       A, B, C, D,
-      A_ratio: total ? A / total * 100 : 0,
-      B_ratio: total ? B / total * 100 : 0,
-      C_ratio: total ? C / total * 100 : 0,
-      D_ratio: total ? D / total * 100 : 0,
-      auto_coverage_rate: total ? auto / total * 100 : 0,
-      auto_succ_rate: total ? A / total * 100 : 0,
-      B_to_manual_rate: total ? B / total * 100 : 0,
+      ...dsum,
+      B_to_manual_rate: dsum.auto_fail_rate,
       total_profit: profit_sum,
       avg_profit: total ? profit_sum / total : 0,
       profit_pos,
@@ -2125,33 +2164,36 @@ function buildRangeData(start, end, rangeLabel) {
   // 给每个天级数组元素注入所属日期（_sumArraysBy 用它算"出现天数"）
   const tagged = key => dayArr.map(d => (d[key] || []).map(x => Object.assign({}, x, { _range_date: d._range_date })));
 
-  // ---- summary（口径与 getWeekData 一致）----
-  const sA = dayArr.reduce((s, r) => s + (r.summary.A || 0), 0);
-  const sB = dayArr.reduce((s, r) => s + (r.summary.B || 0), 0);
-  const sC = dayArr.reduce((s, r) => s + (r.summary.C || 0), 0);
-  const sD = dayArr.reduce((s, r) => s + (r.summary.D || 0), 0);
-  const sTotal = dayArr.reduce((s, r) => s + (r.summary.total_orders || 0), 0);
-  const sSeg = dayArr.reduce((s, r) => s + (r.summary.total_segments || 0), 0);
-  const sProfit = dayArr.reduce((s, r) => s + (r.summary.total_profit || 0), 0);
-  const sPos = dayArr.reduce((s, r) => s + (r.summary.profit_pos || 0), 0);
-  const auto = sA + sB;
+  // ---- summary（口径与 getWeekData 一致；2026-12-31 出票总量为主口径）----
+  const dS = (fn) => dayArr.reduce((s, r) => s + (Number(fn(r.summary || {})) || 0), 0);
+  const sA = dS(x => x.A), sB = dS(x => x.B), sC = dS(x => x.C), sD = dS(x => x.D);
+  const sTotal = dS(x => x.total_orders);                       // 订单总量（原单口径）
+  const sTicket = dS(x => (x.ticket_total != null ? x.ticket_total : x.total_orders));
+  const sInv = dS(x => x.invalid_total || 0);
+  const sActual = dS(x => (x.actual_total != null ? x.actual_total : (x.ticket_total != null ? x.ticket_total : x.total_orders)));
+  const sRuleFail = dS(x => x.rule_fail_total || 0);
+  const sOA = dS(x => (x.order_scope ? x.order_scope.A : x.A));
+  const sOB = dS(x => (x.order_scope ? x.order_scope.B : x.B));
+  const sSeg = dS(x => x.total_segments);
+  const sProfit = dS(x => x.total_profit);
+  const sPos = dS(x => x.profit_pos);
+  const dsum = _deriveSummary({
+    A: sA, B: sB, C: sC, D: sD, ticket_total: sTicket, order_total: sTotal,
+    invalid_total: sInv, actual_total: sActual, rule_fail_total: sRuleFail,
+    order_A: sOA, order_B: sOB,
+  });
   const summary = {
     month: rangeLabel,
     total_days: dayArr.length,
     total_orders: sTotal,
     total_segments: sSeg,
     A: sA, B: sB, C: sC, D: sD,
-    A_ratio: sTotal ? sA / sTotal * 100 : 0,
-    B_ratio: sTotal ? sB / sTotal * 100 : 0,
-    C_ratio: sTotal ? sC / sTotal * 100 : 0,
-    D_ratio: sTotal ? sD / sTotal * 100 : 0,
-    auto_coverage_rate: sTotal ? auto / sTotal * 100 : 0,
-    auto_succ_rate: sTotal ? sA / sTotal * 100 : 0,
-    B_to_manual_rate: sTotal ? sB / sTotal * 100 : 0,
+    ...dsum,
+    B_to_manual_rate: dsum.auto_fail_rate,
     total_profit: sProfit,
-    avg_profit: sTotal ? sProfit / sTotal : 0,
+    avg_profit: sTicket ? sProfit / sTicket : 0,
     profit_pos: sPos,
-    profit_pos_rate: sTotal ? sPos / sTotal * 100 : 0,
+    profit_pos_rate: sTicket ? sPos / sTicket * 100 : 0,
     natural_weekly: [],
     order_analysis: null, fuying_luggage: null, deadline: null,
   };
@@ -2274,12 +2316,8 @@ function buildCompareMTD(ym, nDays) {
   if (!m || !m.daily || !m.daily.length) return null;
   const rows = m.daily.slice(0, nDays);
   if (!rows.length) return null;
-  const sum = { A: 0, B: 0, C: 0, D: 0, total: 0, profit_sum: 0, profit_pos: 0 };
-  rows.forEach(d => {
-    sum.A += d.A; sum.B += d.B; sum.C += d.C; sum.D += d.D;
-    sum.total += d.total; sum.profit_sum += d.profit_sum || 0; sum.profit_pos += d.profit_pos || 0;
-  });
-  const auto = sum.A + sum.B;
+  const sum = _aggDailySums(rows);
+  const dsum = _deriveSummary({ ...sum, ticket_total: sum.total });
   const dd = m.daily_detail || {};
   const famB = {}, famD = {}, reB = {}, reD = {};
   const platAgg = {};
@@ -2320,10 +2358,10 @@ function buildCompareMTD(ym, nDays) {
     .sort((a, b) => b.count - a.count);
   return {
     summary: {
-      month: ym + " 同期", total_days: rows.length, total_orders: sum.total,
+      month: ym + " 同期", total_days: rows.length, total_orders: sum.order_total,
+      total_segments: sum.total_segments,
       A: sum.A, B: sum.B, C: sum.C, D: sum.D,
-      auto_succ_rate: sum.total ? sum.A / sum.total * 100 : 0,
-      auto_coverage_rate: sum.total ? auto / sum.total * 100 : 0,
+      ...dsum,
       total_profit: sum.profit_sum, profit_pos: sum.profit_pos,
     },
     fail_families_B: toArr(famB),
@@ -2355,23 +2393,23 @@ function aggregateDayToMonthShape(monthData, dayRow) {  return {
     fail_reasons_B: [], fail_reasons_D: [],
     fail_families_B: [], fail_families_D: [],
     fail_drill_B: [], fail_drill_D: [],
-    summary: {
-      month: dayRow.date,
-      total_days: 1,
-      total_orders: dayRow.total,
-      A: dayRow.A, B: dayRow.B, C: dayRow.C, D: dayRow.D,
-      A_ratio: dayRow.total ? dayRow.A / dayRow.total * 100 : 0,
-      B_ratio: dayRow.total ? dayRow.B / dayRow.total * 100 : 0,
-      C_ratio: dayRow.total ? dayRow.C / dayRow.total * 100 : 0,
-      D_ratio: dayRow.total ? dayRow.D / dayRow.total * 100 : 0,
-      auto_coverage_rate: dayRow.auto_coverage_rate,
-      auto_succ_rate: dayRow.auto_succ_rate,
-      B_to_manual_rate: dayRow.B_ratio,
-      total_profit: dayRow.profit_sum,
-      avg_profit: dayRow.avg_profit,
-      profit_pos: dayRow.profit_pos,
-      profit_pos_rate: dayRow.profit_pos_rate,
-    },
+    summary: (() => {
+      const sums = _aggDailySums([dayRow]);
+      const dsum = _deriveSummary({ ...sums, ticket_total: sums.total });
+      return {
+        month: dayRow.date,
+        total_days: 1,
+        total_orders: sums.order_total,
+        total_segments: sums.total_segments || dayRow.total_segments || 0,
+        A: sums.A, B: sums.B, C: sums.C, D: sums.D,
+        ...dsum,
+        B_to_manual_rate: dsum.auto_fail_rate,
+        total_profit: dayRow.profit_sum,
+        avg_profit: dayRow.avg_profit,
+        profit_pos: dayRow.profit_pos,
+        profit_pos_rate: dayRow.profit_pos_rate,
+      };
+    })(),
     daily: [dayRow],
     _period_type: "day",
     _period_date: dayRow.date,
@@ -2737,7 +2775,7 @@ function renderOverview() {
     if (cs && cs.auto_succ_rate != null) {
       const d = s.auto_succ_rate - cs.auto_succ_rate;
       const arrow = d > 0.5 ? "📈" : d < -0.5 ? "📉" : "➡️";
-      parts.push(`${arrow} 成功率 ${s.auto_succ_rate.toFixed(1)}%（${COMPARE_LABEL} ${d >= 0 ? "+" : ""}${d.toFixed(1)}pp）`);
+      parts.push(`${arrow} 成功率① ${s.auto_succ_rate.toFixed(1)}%（${COMPARE_LABEL} ${d >= 0 ? "+" : ""}${d.toFixed(1)}pp）`);
     }
     // 2. 失败集中在哪
     const failB = (CURRENT_DATA.fail_families_B || []).slice(0, 2);
@@ -2751,22 +2789,50 @@ function renderOverview() {
     return parts;
   })();
 
+  // 2026-12-31：双口径字段兜底（出票总量为主口径，订单总量/航段/覆盖率走订单口径）
+  const tTot = s.ticket_total != null ? s.ticket_total : s.total_orders;
+  const invTot = s.invalid_total || 0;
+  const actTot = s.actual_total != null ? s.actual_total : Math.max(0, tTot - s.C);
+  const rfTot = s.rule_fail_total || 0;
+  const succ1 = s.auto_succ_rate || 0, succ2 = s.auto_succ_rate_2 || 0;
+  const fail1 = s.auto_fail_rate || 0, fail2 = s.auto_fail_rate_2 || 0;
+  const cRate = s.c_rate || 0, fullRuleCov = s.full_rule_coverage_rate || 0;
+  const pc1 = (v) => fmt.pct(v);
   const html = `
     <div class="section">
       <div class="section-title"><span class="anim-hero-mask">💎 核心 KPI</span> · ${monthLabel}
-        <span class="badge badge-info">${s.total_days} 天 · ${fmt.num(s.total_orders)} 单</span>
+        <span class="badge badge-info">${s.total_days} 天 · 订单 ${fmt.num(s.total_orders)} · 出票总量 ${fmt.num(tTot)}</span>
         ${cs ? `<span class="badge badge-info" style="background:#1e3a5f">对比 ${COMPARE_LABEL}</span>` : ""}
       </div>
       ${aiSummary.length ? `
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:10px 16px;background:linear-gradient(135deg,rgba(15,22,38,0.6),rgba(20,30,55,0.4));border:1px solid rgba(124,77,255,0.15);border-radius:10px;font-size:12px;color:#aab5c5">
         ${aiSummary.map(p => `<span>${p}</span>`).join('<span style="color:#8ea4bd">｜</span>')}
       </div>` : ""}
-      <div class="kpi-row cols-7">
+      <div style="font-size:11px;color:#7f93ab;margin:0 0 8px 2px;letter-spacing:1px">总量口径 · 订单总量（原单）与出票总量（取反，剔失效）</div>
+      <div class="kpi-row cols-5">
         <div class="kpi ${kpiCls(s.total_orders, cs && cs.total_orders, 'good')}">
           <div class="kpi-label">📦 订单总数</div>
           <div class="kpi-value" data-count="${s.total_orders}">${fmt.num(s.total_orders)}</div>
-          <div class="kpi-sub">${s.total_days} 天总单</div>
+          <div class="kpi-sub">${s.total_days} 天 · 原单口径</div>
           <div class="kpi-sub-row">${cs ? cmpBadge(s.total_orders, cs.total_orders, "rate", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(tTot, cs && cs.ticket_total, 'good')}">
+          <div class="kpi-label">🎫 出票总量</div>
+          <div class="kpi-value" data-count="${tTot}">${fmt.num(tTot)}</div>
+          <div class="kpi-sub">取反口径 · 剔失效 ${fmt.num(invTot)}</div>
+          <div class="kpi-sub-row">${cs && cs.ticket_total != null ? cmpBadge(tTot, cs.ticket_total, "rate", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(actTot, cs && cs.actual_total, 'good')}">
+          <div class="kpi-label">🧮 实际总量</div>
+          <div class="kpi-value" data-count="${actTot}">${fmt.num(actTot)}</div>
+          <div class="kpi-sub">出票总量 − 订单转人工 ${fmt.num(s.C)}</div>
+          <div class="kpi-sub-row">${cs && cs.actual_total != null ? cmpBadge(actTot, cs.actual_total, "rate", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(invTot, cs && cs.invalid_total, 'bad')}">
+          <div class="kpi-label">🚫 失效总量</div>
+          <div class="kpi-value" data-count="${invTot}">${fmt.num(invTot)}</div>
+          <div class="kpi-sub">拒绝出票 + 取消类</div>
+          <div class="kpi-sub-row">${cs && cs.invalid_total != null ? cmpBadge(invTot, cs.invalid_total, "amount", false) : ""}</div>
         </div>
         <div class="kpi ${kpiCls(s.total_segments, cs && cs.total_segments, 'good')}">
           <div class="kpi-label">✈️ 航段总数</div>
@@ -2774,42 +2840,84 @@ function renderOverview() {
           <div class="kpi-sub">一票 = 1 段 · 往返 = 2 段</div>
           <div class="kpi-sub-row">${cs ? cmpBadge(s.total_segments, cs.total_segments, "rate", false) : ""}</div>
         </div>
+      </div>
+      <div style="font-size:11px;color:#7f93ab;margin:14px 0 8px 2px;letter-spacing:1px">自动化指标 · 统计范围 = 出票总量（全自动覆盖率除外）</div>
+      <div class="kpi-row cols-9">
         <div class="kpi ${kpiCls(s.A, cs && cs.A, 'good')}">
           <div class="kpi-label">✅ 全自动成功</div>
           <div class="kpi-value" data-count="${s.A}">${fmt.num(s.A)}</div>
-          <div class="kpi-sub">A 路径 · 占比 ${fmt.pct(s.A / s.total_orders * 100)}</div>
-          <div class="kpi-sub-row">${cs ? cmpBadge(s.A, cs.A, "rate", false) : ""}</div>
+          <div class="kpi-sub">A 路径 · 占出票总量 ${fmt.pct(tTot ? s.A / tTot * 100 : 0)}</div>
+          <div class="kpi-sub-row">${cs && cs.A != null ? cmpBadge(s.A, cs.A, "rate", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(succ1, cs && cs.auto_succ_rate, 'good')}">
+          <div class="kpi-label">🎯 全自动成功率①</div>
+          <div class="kpi-value" data-count="${succ1}" data-count-dec="2" data-count-suf="%">${fmt.pct(succ1)}</div>
+          <div class="kpi-sub">A ÷ 出票总量</div>
+          <div class="kpi-sub-row">${cs && cs.auto_succ_rate != null ? cmpBadge(succ1, cs.auto_succ_rate, "rate", true) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(succ2, cs && cs.auto_succ_rate_2, 'good')}">
+          <div class="kpi-label">🎯 全自动成功率②</div>
+          <div class="kpi-value" data-count="${succ2}" data-count-dec="2" data-count-suf="%">${fmt.pct(succ2)}</div>
+          <div class="kpi-sub">A ÷ 实际总量</div>
+          <div class="kpi-sub-row">${cs && cs.auto_succ_rate_2 != null ? cmpBadge(succ2, cs.auto_succ_rate_2, "rate", true) : ""}</div>
         </div>
         <div class="kpi ${kpiCls(s.B, cs && cs.B, 'bad')}">
           <div class="kpi-label">❌ 全自动失败</div>
           <div class="kpi-value" data-count="${s.B}">${fmt.num(s.B)}</div>
-          <div class="kpi-sub">B 路径 · 占比 ${fmt.pct(s.B / s.total_orders * 100)}</div>
-          <div class="kpi-sub-row">${cs ? cmpBadge(s.B, cs.B, "amount", false) : ""}</div>
+          <div class="kpi-sub">B 路径 · 占出票总量 ${fmt.pct(tTot ? s.B / tTot * 100 : 0)}</div>
+          <div class="kpi-sub-row">${cs && cs.B != null ? cmpBadge(s.B, cs.B, "amount", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(fail1, cs && cs.auto_fail_rate, 'bad')}">
+          <div class="kpi-label">⚠️ 全自动失败率①</div>
+          <div class="kpi-value" data-count="${fail1}" data-count-dec="2" data-count-suf="%">${fmt.pct(fail1)}</div>
+          <div class="kpi-sub">B ÷ 出票总量</div>
+          <div class="kpi-sub-row">${cs && cs.auto_fail_rate != null ? cmpBadge(fail1, cs.auto_fail_rate, "rate", true) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(fail2, cs && cs.auto_fail_rate_2, 'bad')}">
+          <div class="kpi-label">⚠️ 全自动失败率②</div>
+          <div class="kpi-value" data-count="${fail2}" data-count-dec="2" data-count-suf="%">${fmt.pct(fail2)}</div>
+          <div class="kpi-sub">B ÷ 实际总量</div>
+          <div class="kpi-sub-row">${cs && cs.auto_fail_rate_2 != null ? cmpBadge(fail2, cs.auto_fail_rate_2, "rate", true) : ""}</div>
         </div>
         <div class="kpi ${kpiCls(s.C, cs && cs.C, 'bad')}">
           <div class="kpi-label">🛒 订单转人工</div>
           <div class="kpi-value" data-count="${s.C}">${fmt.num(s.C)}</div>
-          <div class="kpi-sub">C 路径 · 占比 ${fmt.pct(s.C / s.total_orders * 100)}</div>
-          <div class="kpi-sub-row">${cs ? cmpBadge(s.C, cs.C, "amount", false) : ""}</div>
+          <div class="kpi-sub">C 路径 · 占出票总量 ${fmt.pct(tTot ? s.C / tTot * 100 : 0)}</div>
+          <div class="kpi-sub-row">${cs && cs.C != null ? cmpBadge(s.C, cs.C, "amount", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(cRate, cs && cs.c_rate, 'bad')}">
+          <div class="kpi-label">🛒 订单转人工率</div>
+          <div class="kpi-value" data-count="${cRate}" data-count-dec="2" data-count-suf="%">${fmt.pct(cRate)}</div>
+          <div class="kpi-sub">C ÷ 出票总量</div>
+          <div class="kpi-sub-row">${cs && cs.c_rate != null ? cmpBadge(cRate, cs.c_rate, "rate", true) : ""}</div>
         </div>
         <div class="kpi ${kpiCls(s.auto_coverage_rate, cs && cs.auto_coverage_rate, 'good')}">
           <div class="kpi-label">📈 全自动覆盖率</div>
           <div class="kpi-value" data-count="${s.auto_coverage_rate}" data-count-dec="2" data-count-suf="%">${fmt.pct(s.auto_coverage_rate)}</div>
-          <div class="kpi-sub">A+B 占比 · ${fmt.num(s.A+s.B)} 单</div>
+          <div class="kpi-sub">(A+B) ÷ 订单总数 · 订单口径</div>
           <div class="kpi-sub-row">${cs ? cmpBadge(s.auto_coverage_rate, cs.auto_coverage_rate, "rate", true) : ""}</div>
         </div>
-        <div class="kpi ${kpiCls(s.auto_succ_rate, cs && cs.auto_succ_rate, 'good')}">
-          <div class="kpi-label">🎯 全自动成功率</div>
-          <div class="kpi-value" data-count="${s.auto_succ_rate}" data-count-dec="2" data-count-suf="%">${fmt.pct(s.auto_succ_rate)}</div>
-          <div class="kpi-sub">A / (A+B+C+D)</div>
-          <div class="kpi-sub-row">${cs ? cmpBadge(s.auto_succ_rate, cs.auto_succ_rate, "rate", true) : ""}</div>
+      </div>
+      <div style="font-size:11px;color:#7f93ab;margin:14px 0 8px 2px;letter-spacing:1px">规则指标 · 统计范围 = 出票总量 / 实际总量</div>
+      <div class="kpi-row cols-4">
+        <div class="kpi ${kpiCls(rfTot, cs && cs.rule_fail_total, 'bad')}">
+          <div class="kpi-label">🧩 规则配置失败总量</div>
+          <div class="kpi-value" data-count="${rfTot}">${fmt.num(rfTot)}</div>
+          <div class="kpi-sub">未找到出票规则 + 初筛未匹配出票规则</div>
+          <div class="kpi-sub-row">${cs && cs.rule_fail_total != null ? cmpBadge(rfTot, cs.rule_fail_total, "amount", false) : ""}</div>
+        </div>
+        <div class="kpi ${kpiCls(fullRuleCov, cs && cs.full_rule_coverage_rate, 'bad')}">
+          <div class="kpi-label">🧾 全规则覆盖率</div>
+          <div class="kpi-value" data-count="${fullRuleCov}" data-count-dec="2" data-count-suf="%">${fmt.pct(fullRuleCov)}</div>
+          <div class="kpi-sub">规则配置失败 ÷ 实际总量</div>
+          <div class="kpi-sub-row">${cs && cs.full_rule_coverage_rate != null ? cmpBadge(fullRuleCov, cs.full_rule_coverage_rate, "rate", true) : ""}</div>
         </div>
       </div>
     </div>
 
     <div class="section">
       <div class="section-title">🔍 路径分布 · 4 路径
-        <span class="badge badge-info">${fmt.num(s.total_orders)} 单全量</span>
+        <span class="badge badge-info">出票总量 ${fmt.num(tTot)} 单</span>
       </div>
       <div class="chart-box" style="display:flex;justify-content:center;align-items:center;min-height:380px">
         <div id="chart-pathPie" class="chart-area" style="width:100%;max-width:520px;height:380px"></div>
@@ -2873,8 +2981,8 @@ function renderOverview() {
     tooltip: { ...baseEchartsOpt.tooltip, trigger: "item", formatter: tooltipFmt },
     // 中心总数 graphic + 居中饼图
     graphic: [
-      { type: 'text', left: 'center', top: '44%', style: { text: fmt.num(s.total_orders), fill: '#ffffff', fontSize: 36, fontWeight: 800, fontFamily: "'Segoe UI', 'PingFang SC', sans-serif", textAlign: 'center', textShadow: '0 0 16px rgba(0, 229, 255, 0.4)' } },
-      { type: 'text', left: 'center', top: '58%', style: { text: '总订单数', fill: 'rgba(148, 163, 184, 0.85)', fontSize: 12, fontFamily: "'Segoe UI', 'PingFang SC', sans-serif", textAlign: 'center', letterSpacing: 1 } },
+      { type: 'text', left: 'center', top: '44%', style: { text: fmt.num(tTot), fill: '#ffffff', fontSize: 36, fontWeight: 800, fontFamily: "'Segoe UI', 'PingFang SC', sans-serif", textAlign: 'center', textShadow: '0 0 16px rgba(0, 229, 255, 0.4)' } },
+      { type: 'text', left: 'center', top: '58%', style: { text: '出票总量', fill: 'rgba(148, 163, 184, 0.85)', fontSize: 12, fontFamily: "'Segoe UI', 'PingFang SC', sans-serif", textAlign: 'center', letterSpacing: 1 } },
     ],
     series: [{
       type: "pie",
@@ -4453,10 +4561,12 @@ function renderFailureAnalysis() {
       curFailFamiliesD = dayData.fail_families_D || [];
       curSummaryB = dayData.summary.B;
       curSummaryD = dayData.summary.D;
-      curTotalB = dayData.summary.total_orders;
-      curTotalD = dayData.summary.total_orders;
+      // 2026-12-31：失败分析改为出票总量口径
+      const _tDay = dayData.summary.ticket_total != null ? dayData.summary.ticket_total : dayData.summary.total_orders;
+      curTotalB = _tDay;
+      curTotalD = _tDay;
       curSummaryA = dayData.summary.A;
-      curTotalA = dayData.summary.total_orders;
+      curTotalA = _tDay;
     }
   }
   // 兜底：如果日表没数据 / 选月视图，用顶层
@@ -4467,10 +4577,11 @@ function renderFailureAnalysis() {
     curFailFamiliesD = CURRENT_DATA.fail_families_D || [];
     curSummaryB = CURRENT_DATA.summary.B;
     curSummaryD = CURRENT_DATA.summary.D;
-    curTotalB = CURRENT_DATA.summary.total_orders;
-    curTotalD = CURRENT_DATA.summary.total_orders;
+    const _tCur = CURRENT_DATA.summary.ticket_total != null ? CURRENT_DATA.summary.ticket_total : CURRENT_DATA.summary.total_orders;
+    curTotalB = _tCur;
+    curTotalD = _tCur;
     curSummaryA = CURRENT_DATA.summary.A;
-    curTotalA = CURRENT_DATA.summary.total_orders;
+    curTotalA = _tCur;
   }
 
   const cs = COMPARE_DATA;

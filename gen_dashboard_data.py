@@ -54,6 +54,26 @@ MANUAL_KEY = "手工政策转人工并派单"
 # 仅留作参照（订单状态.1=留单订单）
 HOLD_STATUS = "留单订单"
 
+# ---- 主单去重口径补充（2026-12-30 部门对齐口径，用户拍板） ----
+# ① 拆单子单不计入订单总数：接口段（2026-12-09 起）拆出的子单是独立订单号，
+#    订单拆分号=父单号且指向现存订单 → 派生单，剔除只留根单；
+#    （xlsx 段父子同号、靠既有同号聚合合并；找不到父单的 15 行保留）
+# ② 合单结果单不计入订单总数：平台命中合单结果平台 → 剔除，只统计原单；
+#    目前唯一平台「国际小象合单」，后续新增平台在此追加；
+#    平台名含关键字「合单」兜底（新平台按命名规范自动识别）
+# 可用函数参数 exclude_split_children / exclude_merge_results 单独关掉做旧口径对照
+MERGE_RESULT_PLATFORMS = ("国际小象合单",)
+MERGE_RESULT_KEYWORD = "合单"
+DEDUP_EXCLUDE_SPLIT_CHILDREN = True
+DEDUP_EXCLUDE_MERGE_RESULTS = True
+_EMPTY_XH_TOKENS = {"", "0", "0.0", "nan", "None"}
+
+# ---- 出票总量口径（2026-12-31 部门对齐，用户拍板上线） ----
+# 失效总量：平台状态属于「拒绝出票」或取消类（字面 4 态）的原单；待撤回/未出票不算失效。
+INVALID_PLATFORM_STATUSES = {"拒绝出票", "订单取消", "已取消", "已取消（已确认取消）", "cancel"}
+# 规则配置失败：第一次失败原因含以下任一关键词（限定出票总量内）。
+RULE_FAIL_REASON_KEYWORDS = ("未找到出票规则", "初筛没有匹配出票规则")
+
 # 字段标准化
 AIRLINE_NAME = {
     "9C": "春秋", "SL": "狮航", "HO": "吉祥", "AQ": "九元",
@@ -509,11 +529,85 @@ def final_status_label(row) -> str:
     return "其他"
 
 
-def dedup_master_orders(df):
-    """主单去重：同订单号跨天快照 + 同日拆分父子行，最终只算一张主单。
+def add_scope_flags(df):
+    """2026-12-31 口径：给去重后的主单明细打标（不删行）。
+
+    输出布尔列：
+      _in_order   订单总量（原单口径）：剔跨号拆单子单 + 合单结果单 → 92,302（12 月）
+      _in_ticket  出票总量（取反）：剔「有独立子单的拆分原单」+「合单原单」，
+                  保留子单与合单结果单；再踢除失效（拒绝出票/取消类）→ 96,832（12 月）
+                  过渡规则 B（2026-12-31 用户确认）：拆分原单只在「有独立子单」时剔除；
+                  12-08 前 xlsx 段同号拆分的 3,024 个无子单原单保留为业务订单代表单。
+      _invalid    失效总量：平台状态∈INVALID_PLATFORM_STATUSES 的原单（剔子单/合单结果单）
+
+    注：_in_ticket 与 _in_order 互不包含（子单/结果单只在出票总量，合单原单只在订单总量）。
+    行列保持原样，供 build_month_data 分别取 df_o / df_t。
+    """
+    out = df.copy()
+    if len(out) == 0:
+        out["_in_order"] = pd.Series(dtype=bool)
+        out["_in_ticket"] = pd.Series(dtype=bool)
+        out["_invalid"] = pd.Series(dtype=bool)
+        return out
+    oid = out["订单号"].astype(str).str.strip()
+    all_ids = set(oid)
+    if "订单拆分号" in out.columns:
+        xh = out["订单拆分号"].fillna("").astype(str).str.strip()
+        xh = xh.where(~xh.isin(_EMPTY_XH_TOKENS), "")
+    else:
+        xh = pd.Series("", index=out.index)
+    is_child = (xh != "") & (xh != oid) & xh.isin(all_ids)
+
+    if "平台" in out.columns:
+        plat = out["平台"].fillna("").astype(str).str.strip()
+        is_merge_result = plat.isin(MERGE_RESULT_PLATFORMS) | plat.str.contains(MERGE_RESULT_KEYWORD, regex=False)
+    else:
+        is_merge_result = pd.Series(False, index=out.index)
+    if "是否合单" in out.columns:
+        hb = out["是否合单"].fillna("").astype(str).str.strip().isin(["1", "1.0"])
+    else:
+        hb = pd.Series(False, index=out.index)
+    if "订单拆分" in out.columns:
+        split1 = pd.to_numeric(out["订单拆分"], errors="coerce").fillna(0) == 1
+    else:
+        split1 = pd.Series(False, index=out.index)
+    is_merge_orig = hb & (~is_merge_result)
+
+    parent = split1 & (~is_child)
+    referenced = parent & oid.isin(set(xh[is_child]))
+    if "平台状态" in out.columns:
+        st = out["平台状态"].fillna("").astype(str).str.strip()
+        invalid = st.isin(INVALID_PLATFORM_STATUSES)
+    else:
+        invalid = pd.Series(False, index=out.index)
+
+    out["_in_order"] = (~is_child) & (~is_merge_result)
+    out["_invalid"] = invalid & (~is_child) & (~is_merge_result)
+    ticket_pre = is_child | is_merge_result | (
+        (~is_child) & (~is_merge_result) & (~is_merge_orig) & (~referenced)
+    )
+    out["_in_ticket"] = ticket_pre & (~invalid)
+    out.attrs["scope_stats"] = {
+        "rows": int(len(out)),
+        "order_total": int(out["_in_order"].sum()),
+        "ticket_total": int(out["_in_ticket"].sum()),
+        "invalid_total": int(out["_invalid"].sum()),
+        "split_child": int(is_child.sum()),
+        "merge_result": int(is_merge_result.sum()),
+        "merge_orig": int(is_merge_orig.sum()),
+        "split_parent_ref": int(referenced.sum()),
+        "split_parent_noref": int((parent & ~referenced).sum()),
+    }
+    return out
+
+
+def dedup_master_orders(df, exclude_split_children=DEDUP_EXCLUDE_SPLIT_CHILDREN,
+                        exclude_merge_results=DEDUP_EXCLUDE_MERGE_RESULTS):
+    """主单去重：同订单号跨天快照 + 同日拆分父子行 + 派生单剔除，最终只算一张主单。
 
     用户拍板（2026-09-05，主口径切换 B 方案）：
-      - 归属日 = 订单首次出现日（下单日）→ 日/月聚合自然无重复
+      - 归属日 = 按「创建时间」首次出现（2026-12-30 细化：最早创建日；缺失/异常时
+        回退首次出现日）→ 日/月聚合自然无重复
       - 最终状态 = 最新一天快照的行（含平台状态/锁定人/平台/航司）
       - 失败原因 = 最早非空快照回填（保住"第一次失败"语义）
     拆单修正（2026-11-27，11-26 数据实证）：
@@ -523,8 +617,11 @@ def dedup_master_orders(df):
           * 最后锁定人：任一子行非空即非空（曾转人工优先）
           * 第一次失败原因 / 失败原因：取全组最早非空（C 路径信号不丢）
           * 平台状态 / 订单状态.1 等代表字段：取父行（订单拆分=1，无父行取组内末行）
-      - 聚合后再按"最新一天快照"取代表行（保留跨天口径），归属日仍为首次出现日。
+      - 聚合后再按"最新一天快照"取代表行（保留跨天口径）。
       - 聚合后 path 需要重算：把重算逻辑交给调用方（见 _main_inner：dedup 后再 classify）。
+    派生单剔除（2026-12-30 部门口径，接口段 12-09 起）：
+      - 拆单子单（订单拆分号→现存父单）不计；合单结果单（平台含"合单"）不计。
+      - 可用 exclude_split_children / exclude_merge_results 传 False 回归旧口径对照。
     副作用（口径说明）：航司/平台分布按主单归属行计，拆分单不再按航段重复计。
     """
     if "订单号" not in df.columns:
@@ -532,6 +629,14 @@ def dedup_master_orders(df):
     df = df.copy()
     df["_oid"] = df["订单号"].astype(str).str.strip()
     df = df.sort_values(["_oid", "_file_date"], kind="mergesort")
+
+    # 归属日基准（2026-12-30 用户确认「按创建时间首次出现」）
+    first_seen = df.groupby("_oid")["_file_date"].min()
+    data_min_date = df["_file_date"].min()
+    created_first = None
+    if "创建时间" in df.columns:
+        _cd = pd.to_datetime(df["创建时间"], errors="coerce").dt.strftime("%Y-%m-%d")
+        created_first = _cd.groupby(df["_oid"]).min()
 
     def _first_nonempty(s):
         s = s.fillna("").astype(str).str.strip()
@@ -575,10 +680,29 @@ def dedup_master_orders(df):
                 s = s.where(s != "", None)
                 df[col] = s.groupby(df["_oid"]).transform(_first_nonempty)
 
-    # --- 跨天：按订单号取最新一天的代表行；归属日 = 首次出现日 ---
-    first_date = df.groupby("_oid")["_file_date"].transform("first")
+    # --- 跨天：按订单号取最新一天的代表行；归属日 = 最早创建日（异常回退首次出现日） ---
     dedup = df.groupby("_oid").tail(1).copy()
-    dedup["_file_date"] = first_date.loc[dedup.index]
+    own_date = first_seen.reindex(dedup["_oid"]).astype(str)
+    if created_first is not None:
+        cf = created_first.reindex(dedup["_oid"])
+        # 仅在「创建日更早、且在数据覆盖起点之后」时采用（补数漏数场景修正归属）；
+        # 创建日晚于首次出现日（5 月 2044 单，创建日=出现日+1）视为数据异常，不推后归属。
+        ok = cf.notna() & (cf >= data_min_date) & (cf < own_date)
+        own_date = own_date.where(~ok, cf)
+    dedup["_file_date"] = own_date.values
+
+    # --- 2026-12-31 口径：不删行，改打标（订单总量 / 出票总量 / 失效）---
+    # 旧实现会直接剔除拆单子单/合单结果单 → 只能得到订单总量；
+    # 出票总量需保留子单与合单结果单，故改为打标，由 build_month_data 分口径取数。
+    dedup = add_scope_flags(dedup)
+    st = dedup.attrs.get("scope_stats", {})
+    if st:
+        print(f"[去重·口径] 明细 {st['rows']:,} 行 | 订单总量(原单) {st['order_total']:,} | "
+              f"出票总量(取反) {st['ticket_total']:,} | 失效 {st['invalid_total']:,} | "
+              f"拆单子单 {st['split_child']:,} / 合单结果单 {st['merge_result']:,} / "
+              f"合单原单 {st['merge_orig']:,} / 拆分原单(有子单) {st['split_parent_ref']:,} "
+              f"/ 拆分原单(无子单保留) {st['split_parent_noref']:,}")
+
     drop_cols = [c for c in ("_oid", "_parent_rank", "_lock_v") if c in dedup.columns]
     return (dedup.drop(columns=drop_cols)
             .sort_values("_file_date", kind="mergesort")
@@ -1656,55 +1780,98 @@ def build_month_data(df, month_label, is_daily=False):
     out = {"month": month_label}
 
     # ========== 1. summary ==========
-    n = len(df)
-    A = (df["path"] == "A").sum()
-    B = (df["path"] == "B").sum()
-    C = (df["path"] == "C").sum()
-    D = (df["path"] == "D").sum()
-    profit_all = safe_num(df["利润"])
+    # 2026-12-31 口径：订单总量（原单口径）与出票总量（取反口径）双口径并行
+    if "_in_order" not in df.columns or "_in_ticket" not in df.columns:
+        df = add_scope_flags(df)
+    df_o = df[df["_in_order"]].copy()          # 订单总量：原单口径
+    df_t = df[df["_in_ticket"]].copy()         # 出票总量：取反 + 剔失效（以下全部分析主口径）
+    n_order = len(df_o)
+    n_ticket = len(df_t)
+    invalid_total = int(df["_invalid"].sum())
+
+    A_o = int((df_o["path"] == "A").sum()); B_o = int((df_o["path"] == "B").sum())
+    C_o = int((df_o["path"] == "C").sum()); D_o = int((df_o["path"] == "D").sum())
+    A = int((df_t["path"] == "A").sum())
+    B = int((df_t["path"] == "B").sum())
+    C = int((df_t["path"] == "C").sum())
+    D = int((df_t["path"] == "D").sum())
+    actual_total = n_ticket - C
+
+    profit_all = safe_num(df_t["利润"])
     profit_pos = (profit_all > 0).sum()
-    # 2026-07-20 新增：航段总数
+    # 2026-07-20 新增：航段总数（订单总量口径：和订单总数同一主单集合）
     # 业务定义：航段数 = 段数 × 乘客数
     #   段数 = 航段序列列表 逗号分隔数（如 "去程"=1，"去程, 返程"=2）
     #   乘客数 = 乘客数量 字段
     #   1 单 1 人 1 段 = 1 航段；1 单 2 人 1 段 = 2 航段；
     #   1 单 1 人往返 = 2 航段；1 单 2 人往返 = 4 航段
-    if "航段序列列表" in df.columns:
-        legs_per_order = df["航段序列列表"].fillna("").astype(str).apply(
+    if "航段序列列表" in df_o.columns:
+        legs_per_order = df_o["航段序列列表"].fillna("").astype(str).apply(
             lambda x: len([s for s in x.split(",") if s.strip()])
         )
     else:
-        legs_per_order = pd.Series(1, index=df.index)  # fallback: 1 段
-    if "乘客数量" in df.columns:
-        pax_per_order = pd.to_numeric(df["乘客数量"], errors="coerce").fillna(1).astype(int)
+        legs_per_order = pd.Series(1, index=df_o.index)  # fallback: 1 段
+    if "乘客数量" in df_o.columns:
+        pax_per_order = pd.to_numeric(df_o["乘客数量"], errors="coerce").fillna(1).astype(int)
     else:
-        pax_per_order = pd.Series(1, index=df.index)  # fallback: 1 人
+        pax_per_order = pd.Series(1, index=df_o.index)  # fallback: 1 人
     n_segments = int((legs_per_order * pax_per_order).sum())
+
+    # 规则配置失败总量（出票总量内，第一次失败原因含关键词）
+    if "第一次失败原因" in df_t.columns:
+        _fr = df_t["第一次失败原因"].fillna("").astype(str)
+        _rf_mask = pd.Series(False, index=df_t.index)
+        for kw in RULE_FAIL_REASON_KEYWORDS:
+            _rf_mask |= _fr.str.contains(kw, regex=False)
+        rule_fail_total = int(_rf_mask.sum())
+    else:
+        rule_fail_total = 0
+
     out["summary"] = {
         "month": month_label,
-        "total_days": df["_file_date"].nunique(),
-        "total_orders": int(n),
-        "total_segments": n_segments,  # 航段总数 = 订单中所有航段数累加
-        "A": int(A), "B": int(B), "C": int(C), "D": int(D),
-        "A_ratio": round(A/n*100, 2),
-        "B_ratio": round(B/n*100, 2),
-        "C_ratio": round(C/n*100, 2),
-        "D_ratio": round(D/n*100, 2),
-        "auto_coverage_rate": round((A+B)/n*100, 2),
-        "auto_succ_rate": round(A/n*100, 2) if n else 0,
-        "B_to_manual_rate": round(B/n*100, 2),
+        "total_days": int(df["_file_date"].nunique()),
+        "total_orders": int(n_order),             # 订单总量（原单口径）
+        "total_segments": n_segments,             # 航段总数（订单总量口径）
+        "ticket_total": int(n_ticket),            # 出票总量（取反 + 剔失效）
+        "invalid_total": invalid_total,           # 失效总量（拒绝出票+取消类原单）
+        "actual_total": int(actual_total),        # 实际总量 = 出票总量 - 订单转人工
+        "rule_fail_total": int(rule_fail_total),  # 规则配置失败总量（出票总量内）
+        "full_rule_coverage_rate": round(rule_fail_total / actual_total * 100, 2) if actual_total else 0,
+        "A": A, "B": B, "C": C, "D": D,          # 4 路径：出票总量口径
+        "A_ratio": round(A/n_ticket*100, 2) if n_ticket else 0,
+        "B_ratio": round(B/n_ticket*100, 2) if n_ticket else 0,
+        "C_ratio": round(C/n_ticket*100, 2) if n_ticket else 0,
+        "D_ratio": round(D/n_ticket*100, 2) if n_ticket else 0,
+        # 全自动覆盖率不调整：仍为订单总量口径 (A+B)/订单总数
+        "auto_coverage_rate": round((A_o + B_o)/n_order*100, 2) if n_order else 0,
+        "auto_succ_rate": round(A/n_ticket*100, 2) if n_ticket else 0,                     # 成功率① = A/出票总量
+        "auto_succ_rate_2": round(A/actual_total*100, 2) if actual_total else 0,           # 成功率② = A/实际总量
+        "auto_fail_rate": round(B/n_ticket*100, 2) if n_ticket else 0,                     # 失败率① = B/出票总量
+        "auto_fail_rate_2": round(B/actual_total*100, 2) if actual_total else 0,           # 失败率② = B/实际总量
+        "c_rate": round(C/n_ticket*100, 2) if n_ticket else 0,                             # 订单转人工率
+        "B_to_manual_rate": round(B/n_ticket*100, 2) if n_ticket else 0,
+        "order_scope": {  # 订单总量口径备份（覆盖率的分子/对照/回滚用）
+            "total_orders": int(n_order),
+            "A": A_o, "B": B_o, "C": C_o, "D": D_o,
+            "auto_coverage_rate": round((A_o + B_o)/n_order*100, 2) if n_order else 0,
+            "auto_succ_rate": round(A_o/n_order*100, 2) if n_order else 0,
+        },
         "total_profit": round(float(profit_all.sum()), 2),
         "avg_profit": round(float(profit_all.mean()), 2) if len(profit_all) else 0,
         "profit_pos": int(profit_pos),
         "profit_pos_rate": round(profit_pos/len(profit_all)*100, 2) if len(profit_all) else 0,
     }
 
-    # 2026-07-22 新增: 订单分析（拆分/重复/往返/中转/多人）— 顶层 summary 暴露给 dashboard
-    out["summary"]["order_analysis"] = compute_order_analysis(df)
-    # 2026-07-29 新增: 辅营行李订单明细（path=C 子分类, 平台×航司热力图）
-    out["summary"]["fuying_luggage"] = compute_fuying_luggage(df)
-    # 2026-07-30 新增: 产品时限分析（最新截止日期 - 平台时间, 平台×航司矩阵）
-    out["summary"]["deadline"] = compute_deadline(df)
+    # 2026-07-22 新增: 订单分析（拆分/重复/往返/中转/多人）— 订单结构特征，走订单总量口径
+    out["summary"]["order_analysis"] = compute_order_analysis(df_o)
+    # 2026-07-29 新增: 辅营行李订单明细（path=C 子分类, 平台×航司热力图）— 走出票总量口径
+    out["summary"]["fuying_luggage"] = compute_fuying_luggage(df_t)
+    # 2026-07-30 新增: 产品时限分析（最新截止日期 - 平台时间, 平台×航司矩阵）— 订单结构特征，走订单总量口径
+    out["summary"]["deadline"] = compute_deadline(df_o)
+    # 后续所有 A/B/C/D 派生分析（daily/weekly/airline/platform/channel/staff/失败分析/环节/利润…）
+    # 统一使用出票总量明细 df_t
+    df_full = df
+    df = df_t
 
     # 2026-07-18 新增：今日各小时分桶（取该月最后一天，dashboard 折线图用）
     if "_file_date" in df.columns and not df.empty:
@@ -1736,37 +1903,61 @@ def build_month_data(df, month_label, is_daily=False):
 
     # ========== 2. daily ==========
     daily = []
-    for date, g in df.groupby("_file_date"):
+    for date in sorted(df_o["_file_date"].dropna().unique()):
+        g = df[df["_file_date"] == date]          # 出票总量明细
+        go = df_o[df_o["_file_date"] == date]     # 订单总量明细（原单）
         n = len(g)
+        n_ord = len(go)
         a = int((g["path"] == "A").sum())
         b = int((g["path"] == "B").sum())
         c = int((g["path"] == "C").sum())
         d = int((g["path"] == "D").sum())
+        oa = int((go["path"] == "A").sum())
+        ob = int((go["path"] == "B").sum())
+        inv_day = int((df_full["_invalid"] & (df_full["_file_date"] == date)).sum())
+        if "第一次失败原因" in g.columns:
+            _frg = g["第一次失败原因"].fillna("").astype(str)
+            _rfm = pd.Series(False, index=g.index)
+            for kw in RULE_FAIL_REASON_KEYWORDS:
+                _rfm |= _frg.str.contains(kw, regex=False)
+            rf_day = int(_rfm.sum())
+        else:
+            rf_day = 0
+        actual_day = n - c
         p = safe_num(g["利润"])
         psum = float(p.sum()) if len(p) else 0
         pavg = float(p.mean()) if len(p) else 0
         ppos = int((p > 0).sum()) if len(p) else 0
-        # 2026-07-20 新增：单日航段数（航段 = 段数 × 乘客数）
-        if "航段序列列表" in g.columns:
-            legs = g["航段序列列表"].fillna("").astype(str).apply(
+        # 2026-07-20 新增：单日航段数（航段 = 段数 × 乘客数，订单总量口径）
+        if "航段序列列表" in go.columns:
+            legs = go["航段序列列表"].fillna("").astype(str).apply(
                 lambda x: len([s for s in x.split(",") if s.strip()])
             )
         else:
-            legs = pd.Series(1, index=g.index)
-        if "乘客数量" in g.columns:
-            pax = pd.to_numeric(g["乘客数量"], errors="coerce").fillna(1).astype(int)
+            legs = pd.Series(1, index=go.index)
+        if "乘客数量" in go.columns:
+            pax = pd.to_numeric(go["乘客数量"], errors="coerce").fillna(1).astype(int)
         else:
-            pax = pd.Series(1, index=g.index)
+            pax = pd.Series(1, index=go.index)
         seg_sum = int((legs * pax).sum())
         daily.append({
             "date": date,
-            "total": int(n), "A": a, "B": b, "C": c, "D": d,
-            "total_segments": seg_sum,  # 2026-07-20 新增：单日航段总数
-            "auto_coverage_rate": round((a+b)/n*100, 2) if n else 0,
-            "auto_succ_rate": round(a/n*100, 2) if n else 0,
-            "B_ratio": round(b/n*100, 2) if n else 0,
-            "C_ratio": round(c/n*100, 2) if n else 0,
-            "D_ratio": round(d/n*100, 2) if n else 0,
+            "total": int(n), "order_total": int(n_ord),
+            "invalid_total": inv_day, "actual_total": int(actual_day),
+            "rule_fail_total": int(rf_day),
+            "A": a, "B": b, "C": c, "D": d,
+            "order_A": oa, "order_B": ob,
+            "total_segments": seg_sum,  # 2026-07-20 新增：单日航段总数（订单总量口径）
+            "auto_coverage_rate": round((oa + ob) / n_ord * 100, 2) if n_ord else 0,
+            "auto_succ_rate": round(a / n * 100, 2) if n else 0,
+            "auto_succ_rate_2": round(a / actual_day * 100, 2) if actual_day else 0,
+            "auto_fail_rate": round(b / n * 100, 2) if n else 0,
+            "auto_fail_rate_2": round(b / actual_day * 100, 2) if actual_day else 0,
+            "c_rate": round(c / n * 100, 2) if n else 0,
+            "full_rule_coverage_rate": round(rf_day / actual_day * 100, 2) if actual_day else 0,
+            "B_ratio": round(b / n * 100, 2) if n else 0,
+            "C_ratio": round(c / n * 100, 2) if n else 0,
+            "D_ratio": round(d / n * 100, 2) if n else 0,
             "profit_sum": round(psum, 2),
             "avg_profit": round(pavg, 2),
             "profit_pos": ppos,
@@ -1788,23 +1979,27 @@ def build_month_data(df, month_label, is_daily=False):
                 natural_weekly_def[wk] = {
                     "week": wk, "days": [],
                     "A": 0, "B": 0, "C": 0, "D": 0, "total": 0,
+                    "order_A": 0, "order_B": 0, "order_total": 0,
                     "profit_sum": 0.0,
                 }
             w = natural_weekly_def[wk]
             w["A"] += r["A"]; w["B"] += r["B"]; w["C"] += r["C"]; w["D"] += r["D"]
+            w["order_A"] += r.get("order_A", 0); w["order_B"] += r.get("order_B", 0)
+            w["order_total"] += r.get("order_total", r["total"])
             w["total"] += r["total"]; w["profit_sum"] += r["profit_sum"]
             w["days"].append(r["date"])
 
         natural_weekly = []
         for wk in sorted(natural_weekly_def.keys()):
             w = natural_weekly_def[wk]
-            auto = w["A"] + w["B"]
+            ord_tot = w["order_total"] or w["total"]
             natural_weekly.append({
                 "week": wk,
                 "date_range": f"{min(w['days'])}~{max(w['days'])}",
                 "days": w["days"],
                 "total": w["total"], "A": w["A"], "B": w["B"], "C": w["C"], "D": w["D"],
-                "auto_coverage_rate": round(auto / w["total"] * 100, 2) if w["total"] else 0,
+                "order_total": w["order_total"],
+                "auto_coverage_rate": round((w["order_A"] + w["order_B"]) / ord_tot * 100, 2) if ord_tot else 0,
                 "auto_succ_rate": round(w["A"] / w["total"] * 100, 2) if w["total"] else 0,
                 "A_ratio": round(w["A"] / w["total"] * 100, 2) if w["total"] else 0,
                 "B_ratio": round(w["B"] / w["total"] * 100, 2) if w["total"] else 0,
@@ -1815,6 +2010,7 @@ def build_month_data(df, month_label, is_daily=False):
 
     # ========== 3. weekly ==========
     weekly_def = defaultdict(lambda: {"A": 0, "B": 0, "C": 0, "D": 0, "total": 0,
+                                      "order_A": 0, "order_B": 0, "order_total": 0,
                                       "profit_sum": 0.0, "profit_cnt": 0, "days": []})
     for r in daily:
         dt = datetime.strptime(r["date"], "%Y-%m-%d")
@@ -1822,19 +2018,23 @@ def build_month_data(df, month_label, is_daily=False):
         wk = monday.strftime("%Y-W%W")
         w = weekly_def[wk]
         w["A"] += r["A"]; w["B"] += r["B"]; w["C"] += r["C"]; w["D"] += r["D"]
+        w["order_A"] += r.get("order_A", 0); w["order_B"] += r.get("order_B", 0)
+        w["order_total"] += r.get("order_total", r["total"])
         w["total"] += r["total"]; w["profit_sum"] += r["profit_sum"]
         w["days"].append(r["date"])
     weekly = []
     for wk in sorted(weekly_def.keys()):
         w = weekly_def[wk]
+        ord_tot = w["order_total"] or w["total"]
         weekly.append({
             "week": wk,
             "date_range": f"{min(w['days'])}~{max(w['days'])}",
             "total": w["total"], "A": w["A"], "B": w["B"], "C": w["C"], "D": w["D"],
-            "auto_coverage_rate": round((w["A"]+w["B"])/w["total"]*100, 2),
+            "order_total": w["order_total"],
+            "auto_coverage_rate": round((w["order_A"] + w["order_B"]) / ord_tot * 100, 2) if ord_tot else 0,
             "auto_succ_rate": round(w["A"]/w["total"]*100, 2) if w["total"] else 0,
-            "A_ratio": round(w["A"]/w["total"]*100, 2),
-            "B_ratio": round(w["B"]/w["total"]*100, 2),
+            "A_ratio": round(w["A"]/w["total"]*100, 2) if w["total"] else 0,
+            "B_ratio": round(w["B"]/w["total"]*100, 2) if w["total"] else 0,
             "profit_sum": round(w["profit_sum"], 2),
             "avg_profit": round(w["profit_sum"]/w["total"], 2) if w["total"] else 0,
         })
@@ -2490,7 +2690,7 @@ def build_month_data(df, month_label, is_daily=False):
         insights.append({
             "title": "🚨 9C 航司异常集中",
             "level": "danger",
-            "text": f"9C 单量 {nine_c['total']:,}（占 {nine_c['total']/out['summary']['total_orders']*100:.1f}%），D 订单处理中 {nine_c['D']} 单，D 占比 {nine_c['D_ratio']:.1f}%。",
+            "text": f"9C 单量 {nine_c['total']:,}（占 {nine_c['total']/out['summary']['ticket_total']*100:.1f}%），D 订单处理中 {nine_c['D']} 单，D 占比 {nine_c['D_ratio']:.1f}%。",
         })
     out["insights"] = insights
 
@@ -2583,9 +2783,15 @@ def _main_inner(args):
     print(f"[切分·快照口径] 总={len(df_snap):,} 行 | "
           f"A={(df_snap['path']=='A').sum():,}, B={(df_snap['path']=='B').sum():,}, "
           f"C={(df_snap['path']=='C').sum():,}, D={(df_snap['path']=='D').sum():,}")
-    print(f"[切分·独立订单口径] 总={len(df_all):,} 张主单 | "
-          f"A={(df_all['path']=='A').sum():,}, B={(df_all['path']=='B').sum():,}, "
-          f"C={(df_all['path']=='C').sum():,}, D={(df_all['path']=='D').sum():,}\n")
+    _o = df_all[df_all["_in_order"]] if "_in_order" in df_all.columns else df_all
+    _t = df_all[df_all["_in_ticket"]] if "_in_ticket" in df_all.columns else df_all
+    print(f"[切分·订单总量(原单)] 总={len(_o):,} | "
+          f"A={(_o['path']=='A').sum():,}, B={(_o['path']=='B').sum():,}, "
+          f"C={(_o['path']=='C').sum():,}, D={(_o['path']=='D').sum():,}")
+    print(f"[切分·出票总量(取反)] 总={len(_t):,} | "
+          f"A={(_t['path']=='A').sum():,}, B={(_t['path']=='B').sum():,}, "
+          f"C={(_t['path']=='C').sum():,}, D={(_t['path']=='D').sum():,} | "
+          f"失效={int(df_all['_invalid'].sum()) if '_invalid' in df_all.columns else 0:,}\n")
 
     # v11（2026-09-03）：AI 语义归因预 pass
     # 规则未命中的 unique 原因交给智谱 GLM 归类（带全量缓存 + 失败降级），
