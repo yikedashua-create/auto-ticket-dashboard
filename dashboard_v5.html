@@ -2978,11 +2978,17 @@ function renderOverview() {
     { name: "D 订单处理中", value: s.D, itemStyle: { color: color.D } },
   ];
   const tooltipFmt = (p) => {
-    if (!cs2) return "{b}<br>{c} 单 ({d}%)";
-    const prev = { "A 全自动成功": cs2.A, "B 全自动失败": cs2.B, "C 订单转人工": cs2.C, "D 订单处理中": cs2.D }[p.name] ?? 0;
-    const diff = p.value - prev;
-    const sign = diff > 0 ? "+" : (diff < 0 ? "" : "·");
-    return "{b}<br>当前: {c} 单 ({d}%)<br>对比: " + prev + " 单<br>差: " + sign + diff + " 单";
+    // 注意：函数式 formatter 不会替换 {b}/{c}/{d} 占位符（那是字符串模板专属），
+    // 必须用 p.name/p.value/p.percent 手拼，否则悬浮显示字面占位符
+    const prevMap = { "A 全自动成功": cs2 && cs2.A, "B 全自动失败": cs2 && cs2.B, "C 订单转人工": cs2 && cs2.C, "D 订单处理中": cs2 && cs2.D };
+    let tip = `<b>${p.name}</b><br>当前 ${fmt.num(p.value)} 单（${p.percent}%）`;
+    const prev = prevMap[p.name];
+    if (prev != null) {
+      const diff = p.value - prev;
+      const sign = diff > 0 ? "+" : "";
+      tip += `<br>对比: ${fmt.num(prev)} 单<br>差: ${sign}${fmt.num(diff)} 单`;
+    }
+    return tip;
   };
   createChart("chart-pathPie", {
     ...baseEchartsOpt,
