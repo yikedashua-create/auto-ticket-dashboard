@@ -153,6 +153,7 @@
     display: grid;
     gap: 12px;
   }
+  .kpi-row.cols-2 { grid-template-columns: repeat(2, 1fr); }
   .kpi-row.cols-4 { grid-template-columns: repeat(4, 1fr); }
   .kpi-row.cols-5 { grid-template-columns: repeat(5, 1fr); }
   .kpi-row.cols-6 { grid-template-columns: repeat(6, 1fr); }
@@ -2904,7 +2905,7 @@ function renderOverview() {
         </div>
       </div>
       <div style="font-size:11px;color:#7f93ab;margin:14px 0 8px 2px;letter-spacing:1px">规则指标 · 统计范围 = 出票总量 / 实际总量</div>
-      <div class="kpi-row cols-4">
+      <div class="kpi-row cols-2">
         <div class="kpi ${kpiCls(rfTot, cs && cs.rule_fail_total, 'bad')}">
           <div class="kpi-label">🧩 规则配置失败总量</div>
           <div class="kpi-value" data-count="${rfTot}">${fmt.num(rfTot)}</div>
