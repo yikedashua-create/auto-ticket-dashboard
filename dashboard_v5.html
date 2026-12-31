@@ -2013,7 +2013,7 @@ function _deriveSummary(x) {
     auto_fail_rate: t ? r2((x.B || 0) / t * 100) : 0,
     auto_fail_rate_2: actual ? r2((x.B || 0) / actual * 100) : 0,
     c_rate: t ? r2((x.C || 0) / t * 100) : 0,
-    full_rule_coverage_rate: actual ? r2((x.rule_fail_total || 0) / actual * 100) : 0,
+    full_rule_coverage_rate: actual ? r2((1 - (x.rule_fail_total || 0) / actual) * 100) : 0,
   };
 }
 
@@ -2906,10 +2906,10 @@ function renderOverview() {
           <div class="kpi-sub">未找到出票规则 + 初筛未匹配出票规则</div>
           <div class="kpi-sub-row">${cs && cs.rule_fail_total != null ? cmpBadge(rfTot, cs.rule_fail_total, "amount", false) : ""}</div>
         </div>
-        <div class="kpi ${kpiCls(fullRuleCov, cs && cs.full_rule_coverage_rate, 'bad')}">
+        <div class="kpi ${kpiCls(fullRuleCov, cs && cs.full_rule_coverage_rate, 'good')}">
           <div class="kpi-label">🧾 全规则覆盖率</div>
           <div class="kpi-value" data-count="${fullRuleCov}" data-count-dec="2" data-count-suf="%">${fmt.pct(fullRuleCov)}</div>
-          <div class="kpi-sub">规则配置失败 ÷ 实际总量</div>
+          <div class="kpi-sub">1 − 规则配置失败 ÷ 实际总量</div>
           <div class="kpi-sub-row">${cs && cs.full_rule_coverage_rate != null ? cmpBadge(fullRuleCov, cs.full_rule_coverage_rate, "rate", true) : ""}</div>
         </div>
       </div>

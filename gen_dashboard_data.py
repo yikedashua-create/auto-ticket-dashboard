@@ -1836,7 +1836,7 @@ def build_month_data(df, month_label, is_daily=False):
         "invalid_total": invalid_total,           # 失效总量（拒绝出票+取消类原单）
         "actual_total": int(actual_total),        # 实际总量 = 出票总量 - 订单转人工
         "rule_fail_total": int(rule_fail_total),  # 规则配置失败总量（出票总量内）
-        "full_rule_coverage_rate": round(rule_fail_total / actual_total * 100, 2) if actual_total else 0,
+        "full_rule_coverage_rate": round((1 - rule_fail_total / actual_total) * 100, 2) if actual_total else 0,  # 全规则覆盖率 = 1 - 规则配置失败总量/实际总量
         "A": A, "B": B, "C": C, "D": D,          # 4 路径：出票总量口径
         "A_ratio": round(A/n_ticket*100, 2) if n_ticket else 0,
         "B_ratio": round(B/n_ticket*100, 2) if n_ticket else 0,
@@ -1954,7 +1954,7 @@ def build_month_data(df, month_label, is_daily=False):
             "auto_fail_rate": round(b / n * 100, 2) if n else 0,
             "auto_fail_rate_2": round(b / actual_day * 100, 2) if actual_day else 0,
             "c_rate": round(c / n * 100, 2) if n else 0,
-            "full_rule_coverage_rate": round(rf_day / actual_day * 100, 2) if actual_day else 0,
+            "full_rule_coverage_rate": round((1 - rf_day / actual_day) * 100, 2) if actual_day else 0,
             "B_ratio": round(b / n * 100, 2) if n else 0,
             "C_ratio": round(c / n * 100, 2) if n else 0,
             "D_ratio": round(d / n * 100, 2) if n else 0,
