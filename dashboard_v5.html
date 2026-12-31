@@ -2728,13 +2728,18 @@ function renderOverview() {
   };
 
   // 2026-07-30 新增: 自动化成功率排行 (航司/渠道, 目标线, 3 档状态徽章)
-  //   - 筛选 auto_succ_rate > 0 (排除数据缺失项) → 降序 (最优秀排前面) → 全量
+  //   - 2026-12-31 口径改成功率②＝A÷实际总量（实际总量＝进单−C，C 不进分母）
+  //   - 筛选 rate2 > 0 (排除数据缺失项) → 降序 (最优秀排前面) → 全量
   //   - 3 档阈值: ≥目标 达标 / ≥50% 中等 / <50% 待改
   //   - 行式: [名称] [进度条（含目标线）] [成功率%] [状态徽章·差值%] [订单量]
   //   - v11.4（2026-09-06）：目标值按月可配（targets.json），差值带 %，加订单量列
   const SUCC_TARGET = getMonthTarget(CURRENT_MONTH);
+  const rate2Of = (r) => {
+    const actual = (r.total || 0) - (r.C || 0);
+    return actual > 0 ? (r.A || 0) / actual * 100 : 0;
+  };
   const succRowHtml = (r, type) => {
-    const rate = r.auto_succ_rate || 0;
+    const rate = rate2Of(r);
     let level, badgeText, color, glow;
     if (rate >= SUCC_TARGET) { level = 'perfect'; badgeText = '达标'; color = '#00ff88'; glow = 'rgba(0,255,136,0.4)'; }
     else if (rate >= 50)     { level = 'mid';     badgeText = '中等'; color = '#00e5ff'; glow = 'rgba(0,229,255,0.3)'; }
@@ -2757,13 +2762,13 @@ function renderOverview() {
         <span class="succ-cnt">${cntStr}</span>
       </div>`;
   };
-  // 全量 (32 航司 + 15 渠道), 降序: 最优秀排前面
+  // 全量 (32 航司 + 15 渠道), 降序: 最优秀排前面（口径＝成功率②）
   const succAirlines = (CURRENT_DATA.airline || [])
-    .filter(a => (a.auto_succ_rate || 0) > 0)
-    .sort((a, b) => b.auto_succ_rate - a.auto_succ_rate);
+    .filter(a => rate2Of(a) > 0)
+    .sort((a, b) => rate2Of(b) - rate2Of(a));
   const succChannels = (CURRENT_DATA.channel || [])
-    .filter(c => (c.auto_succ_rate || 0) > 0)
-    .sort((a, b) => b.auto_succ_rate - a.auto_succ_rate);
+    .filter(c => rate2Of(c) > 0)
+    .sort((a, b) => rate2Of(b) - rate2Of(a));
 
   // 2026-07-30 回滚: 还原 7-KPI 横排 + 4 路径饼图 原始结构
   // 之前 c58e06e 误改成 marketing-style hero, 太花且改了用户原本的布局, 已退回
@@ -2928,6 +2933,7 @@ function renderOverview() {
       <div class="section-title">✈️ 航司自动化成功率（目标 ${SUCC_TARGET}% · 本月可配）
         <span class="badge badge-info">全量 ${succAirlines.length} 航司（优→差）</span>
       </div>
+      <div style="font-size:11px;color:#8ea4bd;margin:-4px 0 8px">口径＝全自动成功率②＝A ÷ 实际总量（实际总量＝进单 − C 订单转人工，C 不进分母）；右侧单量为进单。</div>
       <div class="succ-list">${succAirlines.map(a => succRowHtml(a, 'airline')).join("")}</div>
     </div>
 
@@ -2935,6 +2941,7 @@ function renderOverview() {
       <div class="section-title">🛒 渠道自动化成功率（目标 ${SUCC_TARGET}% · 本月可配）
         <span class="badge badge-info">全量 ${succChannels.length} 渠道（优→差）</span>
       </div>
+      <div style="font-size:11px;color:#8ea4bd;margin:-4px 0 8px">口径＝全自动成功率②＝A ÷ 实际总量（实际总量＝进单 − C 订单转人工，C 不进分母）；右侧单量为进单。</div>
       <div class="succ-list">${succChannels.map(c => succRowHtml(c, 'channel')).join("")}</div>
     </div>
 
@@ -3387,22 +3394,25 @@ function renderAirline() {
       <div style="max-height: 600px; overflow-y: auto;">
         <table class="data-table">
           <thead>
-            <tr><th>航司</th><th>分层</th><th>订单</th><th>覆盖率</th><th>成功率</th><th>B%</th><th>D%</th><th>单均利润</th><th>总利润</th></tr>
+            <tr><th>航司</th><th>分层</th><th>订单</th><th>覆盖率</th><th>成功率②</th><th>B%</th><th>D%</th><th>单均利润</th><th>总利润</th></tr>
           </thead>
           <tbody>
-            ${CURRENT_DATA.airline.map(a => `
+            ${CURRENT_DATA.airline.map(a => {
+              const act = (a.total || 0) - (a.C || 0);
+              const s2 = act > 0 ? a.A / act * 100 : 0;
+              return `
               <tr>
                 <td><b>${a.airline}</b></td>
                 <td><span style="color:${tierColor(a.tier)};font-size:11px">${tierLabel(a.tier)}</span></td>
                 <td>${fmt.num(a.total)}</td>
                 <td>${fmt.pct(a.auto_coverage_rate)}</td>
-                <td>${fmt.pct(a.auto_succ_rate)}</td>
+                <td>${fmt.pct(s2)}</td>
                 <td>${fmt.pct(a.B_ratio)}</td>
                 <td class="${a.D_ratio > 3 ? 'neg' : ''}">${fmt.pct(a.D_ratio)}</td>
                 <td class="${a.avg_profit >= 0 ? 'pos' : 'neg'}">${fmt.avg(a.avg_profit)}</td>
                 <td class="${(a.profit_sum >= 0) ? 'pos' : 'neg'}">¥${fmt.money(a.profit_sum)}</td>
               </tr>
-            `).join("")}
+            `; }).join("")}
           </tbody>
         </table>
       </div>
@@ -3629,10 +3639,13 @@ function renderChannel() {
       <div style="max-height: 600px; overflow-y: auto;">
         <table class="data-table">
           <thead>
-            <tr><th>渠道</th><th>订单</th><th>A</th><th>B</th><th>C</th><th>D</th><th>覆盖率</th><th>成功率</th><th>单均</th><th>总利润</th></tr>
+            <tr><th>渠道</th><th>订单</th><th>A</th><th>B</th><th>C</th><th>D</th><th>覆盖率</th><th>成功率②</th><th>单均</th><th>总利润</th></tr>
           </thead>
           <tbody>
-            ${chList.map(c => `
+            ${chList.map(c => {
+              const act = (c.total || 0) - (c.C || 0);
+              const s2 = act > 0 ? c.A / act * 100 : 0;
+              return `
               <tr>
                 <td><b>${c.channel}</b></td>
                 <td>${fmt.num(c.total)}</td>
@@ -3641,11 +3654,11 @@ function renderChannel() {
                 <td>${fmt.num(c.C)}</td>
                 <td class="${(c.D > 100) ? 'neg' : ''}">${fmt.num(c.D)}</td>
                 <td>${fmt.pct(c.auto_coverage_rate)}</td>
-                <td>${fmt.pct(c.auto_succ_rate)}</td>
+                <td>${fmt.pct(s2)}</td>
                 <td class="${c.avg_profit >= 0 ? 'pos' : 'neg'}">${fmt.avg(c.avg_profit)}</td>
                 <td class="${(c.profit_sum >= 0) ? 'pos' : 'neg'}">¥${fmt.money(c.profit_sum)}</td>
               </tr>
-            `).join("")}
+            `; }).join("")}
           </tbody>
         </table>
       </div>
